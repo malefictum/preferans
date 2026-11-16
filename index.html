@@ -7928,7 +7928,7 @@ var Net = (function () {
 })();
 
 /* ============================================================
-   КЛАБОР — холл: кто сейчас в меню и о чём говорят
+   ОДЕССКИЙ ПРЕФЕРАНС — холл: кто сейчас в меню и о чём говорят
 
    Своего сервера у игры нет, поэтому холл держит браузер одного из игроков.
    Все занимают один и тот же известный адрес у брокера; кому он достался —
@@ -7936,6 +7936,30 @@ var Net = (function () {
    Ушёл главный — оставшиеся через случайную паузу переизбирают нового.
 
    Истории нет и не задумано: зашёл — видишь то, что говорят сейчас.
+
+   06.11.2026 — ДВА ТРАНСПОРТА. Схема выше (главный-браузер) держалась на
+   двух случайностях: что общий брокер отвечает и что главному не вздумается
+   закрыть вкладку. Ник: «других играющих не всегда видно» — это она и есть:
+   кому не досталось соединения с главным, тот не видел никого, а пока идёт
+   переизбрание, список пуст у всех.
+
+   Теперь главного нет вовсе. Каждый пишет СВОЮ строку в Firestore
+   (`hall/preferans/members/<вкладка>`) и слушает коллекцию целиком; разговор —
+   такие же записи в `hall/preferans/msgs`. Системные строки («вошёл», «сел за
+   стол», «закрыл стол») никто не рассылает: каждый выводит их сам, сравнив
+   новый снимок со старым. Писать некому — значит, и ломаться нечему.
+
+   Старый транспорт оставлен целиком и включается сам, если облако не
+   отвечает или правила ещё не выложены: хуже, чем было, не станет.
+   Ручной выключатель — `localStorage.pref-hall` = `cloud` | `peer` |
+   пусто (само).
+
+   Чего это стоит. Платим чтениями Firestore: своя строка переписывается
+   раз в минуту, и каждая такая запись — одно чтение у каждого, кто сейчас
+   слушает. Поэтому слушаем ТОЛЬКО пока человек в меню: сел за стол — свою
+   строку обновляем, а чужие не читаем (за столом комнаты всё равно не
+   видно). На бесплатном тарифе (50 тыс. чтений в сутки) этого хватает с
+   запасом, пока в меню одновременно сидят единицы, а не десятки.
    ============================================================ */
 var Hall = (function () {
   'use strict';
@@ -7946,6 +7970,8 @@ var Hall = (function () {
 
   var H = {
     on: false, host: false, ready: false,
+    via: '',                        // 'cloud' | 'peer' — каким транспортом живём
+    cloudErr: '',                   // облако огрызнулось, когда комната уже стояла
     peer: null, hostConn: null, conns: [],
     me: { id: '', name: '', face: -1, table: null, where: 'room' },
     members: [], msgs: [], hostName: '',
@@ -7956,6 +7982,7 @@ var Hall = (function () {
   // не должны рушить уже поднятую комнату
   var gen = 0;
   function now() { return Date.now(); }
+  function ls(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
   function hallId() { return Net.PREFIX + HALL; }
   function fire() { if (H.onChange) try { H.onChange(); } catch (e) { } }
 
@@ -7996,6 +8023,41 @@ var Hall = (function () {
     H.me.table = null;
     H.me.where = 'room';
     H.members = []; H.msgs = []; seenIds = null;
+    H.via = ''; H.cloudErr = '';
+
+    /* Сперва облако, брокер — как было, если облако не вышло. Сколько ждать
+       облако: Firebase качается со gstatic и у кого-то не качается вовсе,
+       поэтому ждём семь секунд и уходим к брокеру, а опоздавший ответ
+       облака уже никому не нужен (счётчик `cg`). */
+    var how = ls('pref-hall') || 'auto';
+    if (how !== 'peer' && window.Cloud && Cloud.hall) {
+      var my = ++cg, late = false;
+      setTimeout(function () {
+        if (my !== cg || !H.on || H.via) return;
+        late = true; peerFail(how);
+      }, 7000);
+      Cloud.hall().then(function (h) {
+        if (my !== cg || !H.on || late) return;
+        return fsStart(h);
+      }).catch(function () {
+        if (my !== cg || !H.on || late) return;
+        peerFail(how);
+      });
+      return;
+    }
+    peerEnter();
+  }
+
+  /* Облако не вышло. Выключатель стоит на `cloud` — значит человек просил
+     именно облако, и подменять его брокером молча нельзя: пусть видит
+     «комната недоступна». Во всех прочих случаях идём по-старому. */
+  var cg = 0;
+  function peerFail(how) {
+    if (how === 'cloud') { H.err = 'комната недоступна'; H.on = false; fire(); return; }
+    peerEnter();
+  }
+  function peerEnter() {
+    H.via = 'peer';
     Net.loadPeer().then(function (ok) {
       if (!ok) { H.err = 'нет связи с брокером'; H.on = false; fire(); return; }
       claim();
@@ -8123,6 +8185,7 @@ var Hall = (function () {
   }
 
   function leave() {
+    if (H.via === 'cloud') return fsLeave();
     H.on = false; H.ready = false; H.host = false; gen++;
     if (H.hostConn) { try { Net.send(H.hostConn, { t: 'bye' }); } catch (e) { } }
     try { if (H.peer) H.peer.destroy(); } catch (e) { }
@@ -8294,6 +8357,7 @@ var Hall = (function () {
   function say(text) {
     text = String(text || '').trim().slice(0, 200);
     if (!text || !H.ready) return;
+    if (H.via === 'cloud') return fsSay('msg', text);
     if (H.host) broadcastMsg(H.me.name, text, H.me.id);
     else Net.send(H.hostConn, { t: 'msg', text: text });
   }
@@ -8308,6 +8372,10 @@ var Hall = (function () {
     if (!H.ready) return;
     var was = H.me.table && H.me.table.code;
     H.me.table = code ? { code: code, N: N, go: !!go } : null;
+    /* В облаке объявление — это не рассылка, а своя же строка: её увидят
+       все, кто слушает коллекцию, и строку в разговор каждый напишет себе
+       сам, сравнив снимки (fsDiff). */
+    if (H.via === 'cloud') { fsMe(); return; }
     if (H.host) {
       var m = H.members.filter(function (x) { return x.id === 'host'; })[0];
       if (m) m.table = H.me.table;
@@ -8335,6 +8403,13 @@ var Hall = (function () {
     if (H.me.where === w) return;
     H.me.where = w;
     if (!H.on || !H.ready) return;
+    if (H.via === 'cloud') {
+      fsMe();
+      /* Сел за стол — чужие строки больше не читаем (за столом комнаты не
+         видно, а каждое чужое обновление — чтение). Вернулся — слушаем снова. */
+      if (w === 'room') fsWatchMem(); else fsStopMem();
+      return;
+    }
     if (H.host) {
       var m = null, i;
       for (i = 0; i < H.members.length; i++) if (H.members[i].id === 'host') m = H.members[i];
@@ -8350,6 +8425,7 @@ var Hall = (function () {
     if (typeof face === 'number' && face >= 0) H.me.face = face;
     if (card) H.me.card = card;
     if (!H.ready) return;
+    if (H.via === 'cloud') { fsMe(); return; }
     if (H.host) {
       H.hostName = H.me.name;
       var m = H.members.filter(function (x) { return x.id === 'host'; })[0];
@@ -8364,6 +8440,7 @@ var Hall = (function () {
   function announce(text) {
     text = String(text || '').trim().slice(0, 120);
     if (!text || !H.ready) return;
+    if (H.via === 'cloud') return fsSay('sys', text);
     if (H.host) { line('sys', text); toAll({ t: 'sys', text: text }); }
     else Net.send(H.hostConn, { t: 'note', text: text });
   }
@@ -8379,6 +8456,7 @@ var Hall = (function () {
 
   setInterval(function () {
     if (!H.on || !H.ready) return;
+    if (H.via === 'cloud') return;        // у облачной комнаты свой пульс, пореже
     if (H.host) {
       var t = now(), i, c;
       for (i = H.conns.length - 1; i >= 0; i--) {
@@ -8391,6 +8469,244 @@ var Hall = (function () {
     Net.send(H.hostConn, { t: 'ping' });
     if (H.lastHost && now() - H.lastHost > DEAD) lostHost();
   }, PING);
+
+
+  /* ============================================================
+     ОБЛАЧНАЯ КОМНАТА
+
+     Где лежит:
+       hall/preferans/members/<вкладка> — одна строка на одну открытую игру:
+         {uid, tab, name, face, card, where, table, since, t, exp}
+       hall/preferans/msgs/<авто>       — разговор: {uid, tab, name, kind, text, t, exp}
+
+     `uid` в каждой записи — чтобы правила пускали править только свою
+     (номер даёт облако: вошёл человек в профиль или нет, см. Cloud.hall).
+     `tab` — своя строка на каждую вкладку: номер у вкладок один, а сидят
+     они по отдельности. `t` — когда последний раз о себе напомнили;
+     молчит дольше GHOST — человека тут нет, и строку в списке не держим.
+     `exp` — на случай, если в консоли включат срок хранения: тогда
+     старьё вычистит сам Firestore, бесплатно.
+     ============================================================ */
+
+  var GAME = 'preferans';
+  var HB = 60000;            // как часто переписываем свою строку
+  var GHOST = 200000;        // три пропущенных круга — значит человека нет
+  var SWEEP = 1800000;       // полчаса — такую строку может убрать любой
+  var KEEP = 3600000;        // столько живёт запись, если включён срок хранения
+  var FS = null;
+  var tabId = '';
+
+  /* Своя строка должна пережить F5 (иначе на полминуты в комнате стоят два
+     одинаковых человека) и НЕ делиться между вкладками — потому
+     sessionStorage, а не localStorage. */
+  function fsTab() {
+    if (tabId) return tabId;
+    try { tabId = sessionStorage.getItem('pref-hall-tab') || ''; } catch (e) { }
+    if (!tabId) {
+      tabId = now().toString(36) + Math.random().toString(36).slice(2, 8);
+      try { sessionStorage.setItem('pref-hall-tab', tabId); } catch (e) { }
+    }
+    return tabId;
+  }
+
+  /* Firestore не принимает `undefined` ни в одном поле — а визитку собирает
+     игра, и одно пропущенное число уронило бы запись целиком (и комнату
+     вместе с ней, молча, через откат на брокер). Поэтому визитку чистим. */
+  function clean(v) {
+    if (v === undefined) return null;
+    if (v === null || typeof v !== 'object') return v;
+    if (Object.prototype.toString.call(v) === '[object Array]') return v.map(clean);
+    var o = {};
+    for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k) && v[k] !== undefined) o[k] = clean(v[k]);
+    return o;
+  }
+
+  function fsMem() { return FS.db.collection('hall').doc(GAME).collection('members'); }
+  function fsMsgs() { return FS.db.collection('hall').doc(GAME).collection('msgs'); }
+
+  function fsStart(h) {
+    FS = { db: h.db, uid: h.uid, tab: fsTab(), since: now(), anon: !!h.anon,
+      mem: null, msg: null, beat: null, raw: null, prev: {}, first: true,
+      seen: {}, order: [], firstMsg: true, swept: false };
+    H.via = 'cloud'; H.host = false; H.hostName = ''; H.me.id = FS.tab;
+    FS.beat = setInterval(fsBeat, HB);
+    return fsMe().then(function () {
+      if (!FS) return;
+      fsWatchMsgs();
+      if (H.me.where === 'room') fsWatchMem();
+      else { H.ready = true; fire(); }     // вошли прямо за столом — слушать нечего
+    });
+  }
+
+  /* Облако огрызнулось. Пока комната не поднялась — это приговор транспорту
+     (чаще всего правила не выложены), и мы молча уходим к брокеру: для
+     игрока комната просто работает, как раньше. Если же комната уже стоит,
+     Firestore сам переживёт обрыв и догонит, рушить тут нечего. */
+  function fsErr(e) {
+    if (!FS) return;
+    if (H.ready) { H.cloudErr = (e && (e.code || e.message)) || 'облако'; return; }
+    var how = ls('pref-hall') || 'auto';
+    fsDrop();
+    H.via = ''; H.members = []; H.ready = false; seenIds = null;
+    peerFail(how);
+  }
+
+  function fsDrop() {
+    var f = FS; FS = null;
+    if (!f) return;
+    try { if (f.mem) f.mem(); } catch (e) { }
+    try { if (f.msg) f.msg(); } catch (e) { }
+    if (f.beat) clearInterval(f.beat);
+    return f;
+  }
+
+  // своя строка целиком: переписываем набело — так она починится сама,
+  // даже если её кто-то вычистил как протухшую
+  function fsMe() {
+    if (!FS) return Promise.resolve();
+    var t = now(), tb = H.me.table;
+    return fsMem().doc(FS.tab).set({
+      uid: FS.uid, tab: FS.tab,
+      name: H.me.name || 'Игрок', face: (H.me.face == null ? -1 : H.me.face),
+      card: H.me.card ? clean(H.me.card) : null, where: H.me.where || 'room',
+      table: tb ? { code: tb.code, N: tb.N || 0, go: !!tb.go } : null,
+      since: FS.since, t: t, exp: new Date(t + KEEP)
+    }).catch(fsErr);
+  }
+
+  function fsBeat() {
+    if (!FS || !H.on) return;
+    fsMe();
+    if (FS.mem) { fsList(); fire(); }     // протухшие уходят из списка без нового снимка
+  }
+
+  function fsWatchMem() {
+    if (!FS || FS.mem) return;
+    FS.first = true;                      // первый снимок — это не «все вошли»
+    FS.mem = fsMem().onSnapshot(function (snap) {
+      if (!FS) return;
+      var raw = [];
+      snap.forEach(function (d) { var v = d.data() || {}; v.id = d.id; raw.push(v); });
+      FS.raw = raw;
+      if (!FS.swept) { FS.swept = true; fsSweep(raw); }
+      fsList();
+      H.ready = true; H.err = '';
+      fire();
+    }, fsErr);
+  }
+  function fsStopMem() {
+    if (FS && FS.mem) { try { FS.mem(); } catch (e) { } FS.mem = null; }
+  }
+
+  /* Строки тех, кто не закрыл игру по-человечески (упал браузер, пропал
+     интернет), остаются лежать. В списке их не видно — но копиться им незачем:
+     правила разрешают убрать чужую строку, если ей больше получаса. Чистим
+     понемногу и только один раз за вход — это уборка, а не обязанность. */
+  function fsSweep(raw) {
+    var t = now() - SWEEP, k = 0;
+    for (var i = 0; i < raw.length && k < 5; i++) {
+      if (raw[i].t && raw[i].t < t) { k++; try { fsMem().doc(raw[i].id).delete(); } catch (e) { } }
+    }
+  }
+
+  function fsList() {
+    if (!FS || !FS.raw) return;
+    var t = now();
+    var live = FS.raw.filter(function (v) { return v.t && t - v.t < GHOST; });
+    // порядок по времени входа: кто раньше пришёл, тот выше (как было у брокера)
+    live.sort(function (a, b) {
+      return (a.since || 0) - (b.since || 0) || (a.id < b.id ? -1 : 1);
+    });
+    H.members = live.map(function (v) {
+      return { id: v.id, name: v.name || 'Игрок',
+        face: (typeof v.face === 'number' ? v.face : -1), card: v.card || null,
+        table: v.table || null, where: v.where || 'room', host: false };
+    });
+    fsDiff();
+    noteMembers();
+  }
+
+  /* Главного нет, рассылать системные строки некому — каждый пишет их себе
+     сам, сравнив новый список со старым. Выходит даже честнее: строка
+     появляется ровно у того, кто это изменение увидел. */
+  function fsDiff() {
+    var cur = {}, id, m, p, i;
+    for (i = 0; i < H.members.length; i++) {
+      m = H.members[i];
+      cur[m.id] = { name: m.name, where: m.where,
+        code: m.table ? m.table.code : '', N: m.table ? m.table.N : 0 };
+    }
+    if (FS.first) { FS.first = false; FS.prev = cur; return; }
+    for (id in cur) {
+      m = cur[id]; p = FS.prev[id];
+      if (!p) {
+        line('sys', m.name + ' вошёл в комнату.');
+        if (m.code) tableLine(m.name, m.code, m.N, id);
+        continue;
+      }
+      if (p.where !== m.where) whereLine(m.name, m.where, id);
+      if (m.code && m.code !== p.code) tableLine(m.name, m.code, m.N, id);
+      else if (!m.code && p.code) line('sys', m.name + ' закрыл стол.');
+    }
+    for (id in FS.prev) if (!cur[id]) line('sys', FS.prev[id].name + ' вышел из комнаты.');
+    FS.prev = cur;
+  }
+
+  /* Разговор. Истории не держим (так и задумано), поэтому ПЕРВЫЙ снимок —
+     это прошлое: помечаем прочитанным и не показываем. Дальше показываем
+     только то, что приходит новым. Так обходимся без сверки часов: чьи-то
+     часы могут врать на минуты, а «пришло после меня» врать не может. */
+  function fsWatchMsgs() {
+    if (!FS || FS.msg) return;
+    FS.firstMsg = true;
+    FS.msg = fsMsgs().orderBy('t', 'desc').limit(30).onSnapshot(function (snap) {
+      if (!FS) return;
+      var add = [];
+      snap.forEach(function (d) {
+        if (FS.seen[d.id]) return;
+        FS.seen[d.id] = 1; FS.order.push(d.id);
+        if (!FS.firstMsg) add.push(d.data() || {});
+      });
+      FS.firstMsg = false;
+      if (FS.order.length > 200) {        // помним только то, что ещё может вернуться
+        FS.order.splice(0, 100).forEach(function (k) { delete FS.seen[k]; });
+      }
+      add.sort(function (a, b) { return (a.t || 0) - (b.t || 0); });
+      add.forEach(fsShow);
+    }, fsErr);
+  }
+
+  function fsShow(d) {
+    var txt = String(d.text || '').slice(0, 200);
+    if (!txt) return;
+    if (d.kind === 'sys') return line('sys', txt);
+    line('msg', txt, d.name || 'Игрок');
+    if (d.tab !== FS.tab) snd('msg');
+  }
+
+  function fsSay(kind, text) {
+    if (!FS) return;
+    var t = now();
+    fsMsgs().add({
+      uid: FS.uid, tab: FS.tab, name: H.me.name || 'Игрок',
+      kind: kind, text: text, t: t, exp: new Date(t + KEEP)
+    }).catch(fsErr);
+  }
+
+  function fsLeave() {
+    var f = fsDrop();
+    H.on = false; H.ready = false; H.host = false; H.via = '';
+    H.members = []; H.msgs = []; H.hostName = ''; seenIds = null;
+    if (f) { try { f.db.collection('hall').doc(GAME).collection('members').doc(f.tab).delete(); } catch (e) { } }
+    fire();
+  }
+
+  /* Закрыл вкладку — убираем свою строку сразу, не дожидаясь, пока она
+     протухнет. Запрос может и не успеть уйти — тогда сработает GHOST. */
+  window.addEventListener('pagehide', function () {
+    if (!FS) return;
+    try { fsMem().doc(FS.tab).delete(); } catch (e) { }
+  });
 
   return {
     S: H, enter: enter, leave: leave, say: say, table: table,
@@ -11133,7 +11449,7 @@ var Cloud = (function () {
           if (u) {
             ls(ON, '1');
             claim().catch(function (e) { C.err = msg(e); emit(); });
-          } else { unwatch(); C.owner = false; }
+          } else { unwatch(); C.owner = false; pulled = false; sent = ''; }
           emit();
         });
       });
@@ -11157,8 +11473,30 @@ var Cloud = (function () {
   // отпечаток того, что уезжает в облако: поменялся — пора отправить
   function print() { try { return Boot.exportText(); } catch (e) { return sent; } }
   var sent = '';
+
+  /* ЗАМОК НА ОТПРАВКУ (16.11.2026, найдено в клаборе).
+
+     Ник: «если я залогинюсь с нового браузера, мой профиль не
+     подтянется, А ПЕРЕЗАПИШЕТСЯ И СОТРЁТСЯ». Слияние тут ни при чём —
+     дело в очерёдности. `claim()` сперва занимает место («играю
+     здесь»), и только потом `pull()` подтягивает облачный профиль. А
+     `C.owner` поднимается МЕЖДУ этими шагами — и отправка раз в пять
+     секунд выгружает в облако то, что под рукой: пустой профиль нового
+     браузера. Нажитое затиралось ещё до того, как его прочитали.
+
+     Окно тем шире, чем дольше `waitPrev` ждёт прежнее устройство, —
+     а ждёт он до четырёх секунд, если тот компьютер просто закрыли,
+     не выйдя из игры.
+
+     Поэтому: пока облачный профиль не прочитан, отправлять нечего.
+     Замок снимает только `pull()`, и только когда ему ЕСТЬ что сказать
+     про облако: профиль прочитан или облако честно ответило, что там
+     пусто. Не ответило, не разобралось — молчим до конца сеанса: не
+     отправить своё не страшно, затереть чужое — страшно. */
+  var pulled = false;
+
   function push() {
-    if (!C.user || !C.owner || C.kicked || C.busy) return Promise.resolve();
+    if (!C.user || !C.owner || C.kicked || C.busy || !pulled) return Promise.resolve();
     var fp = print(), text; C.busy = true;
     try { text = Boot.exportText(); } catch (e) { C.busy = false; return Promise.resolve(); }
     return pRef().set({ text: text, t: Date.now(), from: from() })
@@ -11173,9 +11511,17 @@ var Cloud = (function () {
       if (d && d.text) {
         try {
           (function (r) { if (!r.ok) throw new Error(r.why); })(Boot.importText(d.text, true));
-          C.got = Date.now();
-        } catch (e) { C.err = 'облачный профиль не читается: ' + (e.message || e); }
-      } else C.got = Date.now();            // в облаке пусто — но спросили и ответ получили
+          C.got = Date.now(); pulled = true;
+        } catch (e) {
+          /* Облачный профиль есть, но не разобрался. Своим его НЕ
+             накрываем: пока он лежит в облаке, его ещё можно спасти
+             руками («Профиль строкой»); перезапишем — спасать будет
+             нечего. Замок остаётся закрытым, человек видит ошибку. */
+          C.err = 'облачный профиль не читается: ' + (e.message || e);
+          emit();
+          return;
+        }
+      } else { C.got = Date.now(); pulled = true; }   // в облаке пусто — спросили и ответ получили
       emit();
       return push();
     });
@@ -11261,7 +11607,7 @@ var Cloud = (function () {
       return p.then(function () {
         if (C.owner) return sRef().update({ released: true }).catch(function () { });
       }).then(function () {
-        unwatch(); C.owner = false; C.kicked = false; unlock(); ls(ON, null); sent = '';
+        unwatch(); C.owner = false; C.kicked = false; unlock(); ls(ON, null); sent = ''; pulled = false;
         return auth.signOut();
       });
     });
@@ -11292,6 +11638,26 @@ var Cloud = (function () {
   C.reset = function (e) { return run(function () { return auth.sendPasswordResetEmail(e); }); };
   C.signOut = signOut;
   C.push = push;
+  /* ---------- вход для комнаты ----------
+
+     Комнате (p9_hall) нужен Firestore, а не профиль: ей достаточно, чтобы
+     правила увидели ЛЮБОГО назвавшегося. Вошёл человек через Google —
+     берём его же вход; не вошёл — просим анонимный. Анонимный «вошедшим»
+     его нигде не делает (см. onAuthStateChanged выше).
+
+     Отдаём и базу, и номер: номер едет в каждую строку комнаты, по нему
+     правила проверяют, что человек правит только свою. */
+  C.hall = function () {
+    return load().then(function () {
+      if (auth.currentUser) return auth.currentUser;
+      return auth.signInAnonymously().then(function (r) {
+        return (r && r.user) || auth.currentUser;
+      });
+    }).then(function (u) {
+      if (!u || !db) throw new Error('облако не пустило');
+      return { db: db, uid: u.uid, anon: !!u.isAnonymous };
+    });
+  };
   C.msg = msg;
   C.SID = SID;
   return C;
@@ -11317,7 +11683,7 @@ var Boot = (function () {
      в клаборе: чтобы с одного взгляда было видно, КАКАЯ версия сейчас
      открыта. Без него легко час спорить, почему правка «не работает»,
      когда на самом деле открыта старая заливка. */
-  var BUILD = '02.11 11:49';
+  var BUILD = '16.11 13:43';
 
   function ls(k, d) {
     try { var v = localStorage.getItem('pref-' + k); return v == null ? d : v; } catch (e) { return d; }
